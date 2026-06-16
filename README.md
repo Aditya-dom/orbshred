@@ -86,8 +86,10 @@ Per-shred latency delta vs the globally fastest source. If Raw UDP has p50 = 0 �
 **FIRST ARRIVAL WINS**
 For each shred, which source delivered it first. Shows `Won First` (count), `Total Received` (how many shreds that source saw), and `Win Rate` (Won First / Total Received). A source with low total received but high win rate is fast when it has the data — it just doesn't cover all validators.
 
+The `Valid Won` / `Valid Win Rate` columns repeat the race **counting only valid shreds** (see *Shred validity* below). If a source's raw win rate is high but its valid win rate collapses, it was "winning" with invalid/garbage shreds — exactly the failure mode where a relay sprays first-arriving junk. Comparing the two columns is the core diagnostic for "is this source's lead real?"
+
 **COVERAGE & RELIABILITY**
-What fraction of all observed shreds each source received. A source can be fast but still miss shreds — coverage shows reliability. The `Drops` column counts events the source produced but couldn't enqueue because the bounded aggregator channel was full — a non-zero value means the registry briefly fell behind under burst and that source's true production rate is undercounted in the other columns.
+What fraction of all observed shreds each source received. A source can be fast but still miss shreds — coverage shows reliability. The `Drops` column counts events the source produced but couldn't enqueue because the bounded aggregator channel was full — a non-zero value means the registry briefly fell behind under burst and that source's true production rate is undercounted in the other columns. The `Broken` column counts packets that failed to parse as a well-formed shred, and `Invalid %` is the share of a source's packets that were broken or (with signature verification on) carried an invalid leader signature.
 
 **SHRED TYPE BREAKDOWN**
 Data shreds carry actual block content. FEC (code) shreds are Reed-Solomon parity for erasure recovery. High FEC counts with low data counts may indicate the source is only sending recovery data, not primary shreds.
@@ -97,6 +99,28 @@ For Yellowstone and Jito gRPC entries: latency from the earliest shred received 
 
 **YELLOWSTONE gRPC OVERHEAD (entry processed → account update delivered)**
 Only shown when `account_pubkey` is configured. Measures the pure latency Yellowstone adds after the validator finishes executing the entry containing your transaction. This isolates the gRPC pipeline from everything else. Typical values are 0.5–10 ms.
+
+---
+
+## Shred validity
+
+A source can "win" the first-arrival race with packets that aren't actually usable shreds. Orbshred classifies every arrival so you can separate a genuine latency edge from junk that merely arrived first. Two tiers:
+
+**Structural (default, always on, no extra dependencies).** Each packet must decode as a current-format (chained-Merkle) shred — the variant byte must be one of the four recognized values, the header must be long enough, and the slot must be non-zero. This is the first check a Solana validator's shred parser performs, so it catches malformed / truncated / wrong-format packets. Failures are counted per source as `Broken`.
+
+**Signature (opt-in, `--features verify`).** Builds in agave's `solana-ledger` and additionally verifies each shred's Ed25519 signature against the **slot leader's identity key** (reconstructing the Merkle root the way a validator does). This is the definitive "is this genuinely the leader's shred, or relay garbage" check. It reuses the `leader_pubkey` you already configure for the slot filter — in a diagnostic run you filter to a single validator's leader slots, so every genuine shred must carry that validator's signature.
+
+```bash
+# structural validity only (default)
+cargo build --release
+
+# + cryptographic signature verification against the slot leader
+cargo build --release --features verify
+```
+
+With `verify` on and `leader_pubkey` set, the `Valid Win Rate` column reflects only shreds that cryptographically verify. **This is what answers "if you remove the invalid shreds, who actually wins the leader slot?"** — if a relay's raw win rate is high but its valid win rate is near zero, its lead was an artifact of counting invalid shreds, not a real path advantage.
+
+> `solana-ledger` is a heavy dependency (it builds a large slice of the agave tree). The `verify` feature is therefore opt-in; the default build stays lean and is what you want for pure latency benchmarking. The verification logic is the same one used inside `shreds-hub`, so it can also be run there directly.
 
 ---
 

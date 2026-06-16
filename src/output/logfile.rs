@@ -7,6 +7,7 @@ use chrono::Utc;
 use anyhow::Result;
 
 use crate::registry::{Registry, SourceId};
+use crate::shred::Validity;
 
 #[derive(Serialize)]
 struct ShredLogEntry {
@@ -22,6 +23,9 @@ struct ShredLogEntry {
 struct ArrivalEntry {
     source: String,
     delta_ns: u64,
+    /// True if this source's earliest arrival for the shred verified valid.
+    /// Always true when signature verification is off (structural-only).
+    valid: bool,
 }
 
 pub fn write_log(
@@ -39,20 +43,22 @@ pub fn write_log(
         let key = entry.key();
         let rec = entry.value();
 
-        // Collect one entry per source (earliest arrival)
-        let mut by_source: HashMap<SourceId, Instant> = HashMap::new();
-        for &(src, t) in &rec.arrivals {
+        // Collect one entry per source: earliest arrival, plus whether that
+        // earliest arrival was valid.
+        let mut by_source: HashMap<SourceId, (Instant, Validity)> = HashMap::new();
+        for &(src, t, v) in &rec.arrivals {
             by_source
                 .entry(src)
-                .and_modify(|existing| { if t < *existing { *existing = t; } })
-                .or_insert(t);
+                .and_modify(|existing| { if t < existing.0 { *existing = (t, v); } })
+                .or_insert((t, v));
         }
 
         let mut arrivals: Vec<ArrivalEntry> = by_source
             .iter()
-            .map(|(src, &t)| ArrivalEntry {
+            .map(|(src, &(t, v))| ArrivalEntry {
                 source: source_names.get(src).cloned().unwrap_or_else(|| format!("source_{}", src.0)),
                 delta_ns: t.duration_since(rec.first_seen).as_nanos() as u64,
+                valid: v == Validity::Valid,
             })
             .collect();
         arrivals.sort_by_key(|a| a.delta_ns);

@@ -10,8 +10,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use ed25519_dalek::Signer;
 
 use crate::config::JitoConfig;
-use crate::registry::{DropCounters, ShredEvent, SlotEvent, SourceId};
-use crate::shred::parse_shred_key;
+use crate::registry::{SourceCounters, ShredEvent, SlotEvent, SourceId};
+use crate::validate::{Classifier, Outcome};
 
 pub mod proto {
     // shared must be declared as a sibling so generated code resolves super::shared::Socket
@@ -61,9 +61,10 @@ pub async fn run(
     shred_source_id: SourceId,
     entry_source_id: SourceId,
     anchor: crate::sources::kernel_ts::ClockAnchor,
+    classifier: Classifier,
     shred_tx: mpsc::Sender<ShredEvent>,
     slot_tx: mpsc::Sender<SlotEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
 ) -> Result<()> {
     // Direct block engine mode
@@ -71,9 +72,10 @@ pub async fn run(
         let cfg = config.clone();
         let tx = shred_tx.clone();
         let drops_clone = drops.clone();
+        let classifier_clone = classifier.clone();
         let cancel_clone = cancel.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_direct_mode(cfg, tx, drops_clone, cancel_clone, shred_source_id, anchor).await {
+            if let Err(e) = run_direct_mode(cfg, tx, drops_clone, classifier_clone, cancel_clone, shred_source_id, anchor).await {
                 error!("Jito direct mode error: {:#}", e);
             }
         });
@@ -84,6 +86,7 @@ pub async fn run(
         let addr = config.proxy_udp_addr.clone();
         let tx = shred_tx.clone();
         let drops_clone = drops.clone();
+        let classifier_clone = classifier.clone();
         let cancel_clone = cancel.clone();
         let pin_cpu = config.pin_cpu;
         tokio::task::spawn_blocking(move || {
@@ -93,7 +96,7 @@ pub async fn run(
                     Err(e) => warn!("Jito proxy UDP: failed to pin to CPU {}: {}", cpu, e),
                 }
             }
-            udp_listener(&addr, tx, drops_clone, cancel_clone, shred_source_id, anchor, "Jito proxy UDP");
+            udp_listener(&addr, tx, drops_clone, classifier_clone, cancel_clone, shred_source_id, anchor, "Jito proxy UDP");
         });
     }
 
@@ -123,10 +126,12 @@ pub async fn run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_direct_mode(
     config: JitoConfig,
     shred_tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
+    classifier: Classifier,
     cancel: CancellationToken,
     shred_source_id: SourceId,
     anchor: crate::sources::kernel_ts::ClockAnchor,
@@ -153,6 +158,7 @@ async fn run_direct_mode(
         let addr = config.udp_bind_addr.clone();
         let tx = shred_tx.clone();
         let drops_clone = drops.clone();
+        let classifier_clone = classifier.clone();
         let cancel_clone = cancel.clone();
         let pin_cpu = config.pin_cpu;
         tokio::task::spawn_blocking(move || {
@@ -162,7 +168,7 @@ async fn run_direct_mode(
                     Err(e) => warn!("Jito direct UDP: failed to pin to CPU {}: {}", cpu, e),
                 }
             }
-            udp_listener(&addr, tx, drops_clone, cancel_clone, shred_source_id, anchor, "Jito direct UDP");
+            udp_listener(&addr, tx, drops_clone, classifier_clone, cancel_clone, shred_source_id, anchor, "Jito direct UDP");
         });
     } else {
         warn!("Jito direct mode: udp_bind_addr not set — shreds will be sent by Jito but not captured");
@@ -180,10 +186,12 @@ async fn run_direct_mode(
 #[cfg(target_os = "linux")]
 const JITO_RECV_BATCH_SIZE: usize = 64;
 
+#[allow(clippy::too_many_arguments)]
 fn udp_listener(
     bind_addr: &str,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
+    classifier: Classifier,
     cancel: CancellationToken,
     source: SourceId,
     anchor: crate::sources::kernel_ts::ClockAnchor,
@@ -201,16 +209,18 @@ fn udp_listener(
         bind_addr,
         if kernel_ts_enabled { "kernel timestamps, batched recvmmsg" } else { "userland timestamps" }
     );
-    udp_recv_loop(&socket, source, tx, drops, &anchor, &cancel, kernel_ts_enabled, label);
+    udp_recv_loop(&socket, source, tx, drops, &classifier, &anchor, &cancel, kernel_ts_enabled, label);
     info!("{} listener stopped", label);
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn udp_recv_loop(
     socket: &UdpSocket,
     source: SourceId,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
+    classifier: &Classifier,
     anchor: &crate::sources::kernel_ts::ClockAnchor,
     cancel: &CancellationToken,
     kernel_ts_enabled: bool,
@@ -226,14 +236,18 @@ fn udp_recv_loop(
                 Ok(0) => continue,
                 Ok(n) => for i in 0..n {
                     let frame = batch.frame(i);
-                    if let Some(key) = parse_shred_key(frame) {
-                        let event = ShredEvent {
-                            source,
-                            key,
-                            received_at: batch.timestamp(i, anchor),
-                        };
-                        if tx.try_send(event).is_err() {
-                            drops.inc(source);
+                    match classifier.classify(frame) {
+                        Outcome::Broken => drops.inc_broken(source),
+                        Outcome::Shred { key, validity } => {
+                            let event = ShredEvent {
+                                source,
+                                key,
+                                received_at: batch.timestamp(i, anchor),
+                                validity,
+                            };
+                            if tx.try_send(event).is_err() {
+                                drops.inc_drop(source);
+                            }
                         }
                     }
                 },
@@ -241,29 +255,32 @@ fn udp_recv_loop(
             }
         }
     } else {
-        single_udp_loop(socket, source, tx, drops, cancel, label);
+        single_udp_loop(socket, source, tx, drops, classifier, cancel, label);
     }
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn udp_recv_loop(
     socket: &UdpSocket,
     source: SourceId,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
+    classifier: &Classifier,
     _anchor: &crate::sources::kernel_ts::ClockAnchor,
     cancel: &CancellationToken,
     _kernel_ts_enabled: bool,
     label: &str,
 ) {
-    single_udp_loop(socket, source, tx, drops, cancel, label);
+    single_udp_loop(socket, source, tx, drops, classifier, cancel, label);
 }
 
 fn single_udp_loop(
     socket: &UdpSocket,
     source: SourceId,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
+    classifier: &Classifier,
     cancel: &CancellationToken,
     label: &str,
 ) {
@@ -273,10 +290,13 @@ fn single_udp_loop(
         match socket.recv_from(&mut buf) {
             Ok((len, _)) => {
                 let received_at = Instant::now();
-                if let Some(key) = parse_shred_key(&buf[..len]) {
-                    let event = ShredEvent { source, key, received_at };
-                    if tx.try_send(event).is_err() {
-                        drops.inc(source);
+                match classifier.classify(&buf[..len]) {
+                    Outcome::Broken => drops.inc_broken(source),
+                    Outcome::Shred { key, validity } => {
+                        let event = ShredEvent { source, key, received_at, validity };
+                        if tx.try_send(event).is_err() {
+                            drops.inc_drop(source);
+                        }
                     }
                 }
             }
@@ -429,7 +449,7 @@ async fn try_refresh(channel: Channel, tokens: &TokenPair, keypair: &[u8; 64]) -
 async fn run_grpc_entries(
     addr: &str,
     tx: &mpsc::Sender<SlotEvent>,
-    drops: &DropCounters,
+    drops: &SourceCounters,
     cancel: &CancellationToken,
     source_id: SourceId,
 ) -> anyhow::Result<()> {
@@ -453,7 +473,7 @@ async fn run_grpc_entries(
                     received_at: Instant::now(),
                 };
                 if tx.try_send(event).is_err() {
-                    drops.inc(source_id);
+                    drops.inc_drop(source_id);
                 }
             }
             Some(Err(e)) => return Err(e.into()),

@@ -1,22 +1,36 @@
 use std::time::Instant;
-use crate::registry::{DropCounters, Registry, SourceId};
-use crate::shred::ShredType;
+use crate::registry::{SourceCounters, Registry, SourceId};
+use crate::shred::{ShredType, Validity};
 
 /// Stats for a shred-level source (Raw UDP, Jito UDP, DoubleZero, …)
 #[derive(Debug, Default)]
 pub struct SourceStats {
     pub id: SourceId,
     pub name: String,
+    /// Distinct shred keys delivered (≥1 structurally-valid arrival).
     pub received: u64,
     pub data_shreds: u64,
     pub code_shreds: u64,
+    /// Raw first-arrival wins: this source's earliest arrival for a shred was
+    /// the globally-earliest arrival, regardless of validity.
     pub wins: u64,
     pub missed: u64,
     pub dupes: u64,
-    /// Events the source produced but could not enqueue because the bounded
-    /// aggregator channel was full. A non-zero value means the registry was
-    /// momentarily behind and the source's true production rate is undercounted.
+    /// Events dropped to bounded-channel backpressure (see registry).
     pub drops: u64,
+    /// Packets rejected as structurally broken (not a well-formed shred).
+    pub broken: u64,
+    /// Total arrivals (incl. dupes) from this source across all shreds.
+    pub arrivals_total: u64,
+    /// Of `arrivals_total`, those whose validity is `Valid`.
+    pub arrivals_valid: u64,
+    /// Distinct shred keys where this source delivered ≥1 `Valid` arrival
+    /// (denominator for the valid-only win rate).
+    pub valid_received: u64,
+    /// Valid-only first-arrival wins: among shreds that had any valid arrival,
+    /// this source's earliest *valid* arrival was the globally-earliest *valid*
+    /// arrival. This is the win rate with invalid shreds removed.
+    pub valid_wins: u64,
     /// Latency deltas in nanoseconds (vs global first arrival)
     pub latency_ns: Vec<u64>,
 }
@@ -105,7 +119,7 @@ pub fn compute_stats(
     registry: &Registry,
     active_shred_sources: &[(SourceId, String)],
     active_entry_sources: &[(SourceId, String)],
-    drops: &DropCounters,
+    drops: &SourceCounters,
     duration_secs: f64,
 ) -> BenchmarkStats {
     let total_unique_shreds = registry.shreds.len() as u64;
@@ -127,7 +141,8 @@ pub fn compute_stats(
         .map(|(id, name)| SourceStats {
             id: *id,
             name: name.clone(),
-            drops: drops.get(*id),
+            drops: drops.get_drops(*id),
+            broken: drops.get_broken(*id),
             ..Default::default()
         })
         .collect();
@@ -136,33 +151,63 @@ pub fn compute_stats(
         let key = entry.key();
         let rec = entry.value();
 
+        // Globally-earliest VALID arrival for this shred (None if no source
+        // delivered a valid copy). This is the reference for valid-only wins.
+        let first_valid_at: Option<Instant> = rec
+            .arrivals
+            .iter()
+            .filter(|(_, _, v)| *v == Validity::Valid)
+            .map(|(_, t, _)| *t)
+            .min();
+
         for stats in &mut source_stats {
-            let arrivals_from_source: Vec<Instant> = rec
+            let mine: Vec<(Instant, Validity)> = rec
                 .arrivals
                 .iter()
-                .filter(|(src, _)| *src == stats.id)
-                .map(|(_, t)| *t)
+                .filter(|(src, _, _)| *src == stats.id)
+                .map(|(_, t, v)| (*t, *v))
                 .collect();
 
-            if arrivals_from_source.is_empty() {
+            if mine.is_empty() {
                 stats.missed += 1;
                 continue;
             }
 
-            let first = *arrivals_from_source.iter().min().unwrap();
+            // Arrival-level (packet-level, incl. dupes) validity tallies.
+            stats.arrivals_total += mine.len() as u64;
+            stats.arrivals_valid += mine.iter().filter(|(_, v)| *v == Validity::Valid).count() as u64;
+
+            // Key-level coverage.
             stats.received += 1;
             match key.shred_type {
                 ShredType::Data => stats.data_shreds += 1,
                 ShredType::Code => stats.code_shreds += 1,
             }
-            if arrivals_from_source.len() > 1 {
-                stats.dupes += (arrivals_from_source.len() - 1) as u64;
+            if mine.len() > 1 {
+                stats.dupes += (mine.len() - 1) as u64;
             }
+
+            // Raw win: earliest arrival regardless of validity.
+            let first = mine.iter().map(|(t, _)| *t).min().unwrap();
             let delta = first.duration_since(rec.first_seen).as_nanos() as u64;
             if delta == 0 {
                 stats.wins += 1;
             }
             stats.latency_ns.push(delta);
+
+            // Valid-only win: earliest *valid* arrival vs the globally-earliest
+            // valid arrival.
+            let my_first_valid = mine
+                .iter()
+                .filter(|(_, v)| *v == Validity::Valid)
+                .map(|(t, _)| *t)
+                .min();
+            if let Some(mfv) = my_first_valid {
+                stats.valid_received += 1;
+                if first_valid_at == Some(mfv) {
+                    stats.valid_wins += 1;
+                }
+            }
         }
     }
 
@@ -175,7 +220,7 @@ pub fn compute_stats(
                 id: *id,
                 name: name.clone(),
                 slots_seen: 0,
-                drops: drops.get(*id),
+                drops: drops.get_drops(*id),
                 latency_ns: vec![],
             })
             .collect(),

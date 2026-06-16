@@ -6,9 +6,9 @@ use tracing::{error, info, warn};
 use anyhow::Result;
 
 use crate::config::RawUdpConfig;
-use crate::registry::{DropCounters, ShredEvent, SourceId};
-use crate::shred::parse_shred_key;
+use crate::registry::{SourceCounters, ShredEvent, SourceId};
 use crate::sources::kernel_ts::ClockAnchor;
+use crate::validate::{Classifier, Outcome};
 
 /// Batch size for `recvmmsg`-based reception (Linux + kernel-ts path).
 /// Sized to comfortably amortize syscall cost during slot-boundary bursts
@@ -20,8 +20,9 @@ pub async fn run(
     config: RawUdpConfig,
     source_id: SourceId,
     anchor: ClockAnchor,
+    classifier: Classifier,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
 ) -> Result<()> {
     let bind_addr = config.bind_addr.clone();
@@ -61,7 +62,7 @@ pub async fn run(
             if kernel_ts_enabled { "kernel timestamps, batched recvmmsg" } else { "userland timestamps" }
         );
 
-        run_recv_loop(socket, source_id, anchor, tx, drops, cancel, kernel_ts_enabled);
+        run_recv_loop(socket, source_id, anchor, classifier, tx, drops, cancel, kernel_ts_enabled);
         info!("Raw UDP listener stopped");
     });
 
@@ -69,12 +70,14 @@ pub async fn run(
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn run_recv_loop(
     socket: UdpSocket,
     source_id: SourceId,
     anchor: ClockAnchor,
+    classifier: Classifier,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
     kernel_ts_enabled: bool,
 ) {
@@ -89,14 +92,18 @@ fn run_recv_loop(
                 Ok(n) => {
                     for i in 0..n {
                         let frame = batch.frame(i);
-                        if let Some(key) = parse_shred_key(frame) {
-                            let event = ShredEvent {
-                                source: source_id,
-                                key,
-                                received_at: batch.timestamp(i, &anchor),
-                            };
-                            if tx.try_send(event).is_err() {
-                                drops.inc(source_id);
+                        match classifier.classify(frame) {
+                            Outcome::Broken => drops.inc_broken(source_id),
+                            Outcome::Shred { key, validity } => {
+                                let event = ShredEvent {
+                                    source: source_id,
+                                    key,
+                                    received_at: batch.timestamp(i, &anchor),
+                                    validity,
+                                };
+                                if tx.try_send(event).is_err() {
+                                    drops.inc_drop(source_id);
+                                }
                             }
                         }
                     }
@@ -105,28 +112,31 @@ fn run_recv_loop(
             }
         }
     } else {
-        single_recv_loop(socket, source_id, tx, drops, cancel);
+        single_recv_loop(socket, source_id, classifier, tx, drops, cancel);
     }
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn run_recv_loop(
     socket: UdpSocket,
     source_id: SourceId,
     _anchor: ClockAnchor,
+    classifier: Classifier,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
     _kernel_ts_enabled: bool,
 ) {
-    single_recv_loop(socket, source_id, tx, drops, cancel);
+    single_recv_loop(socket, source_id, classifier, tx, drops, cancel);
 }
 
 fn single_recv_loop(
     socket: UdpSocket,
     source_id: SourceId,
+    classifier: Classifier,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
 ) {
     let mut buf = vec![0u8; 1280];
@@ -135,10 +145,13 @@ fn single_recv_loop(
         match socket.recv_from(&mut buf) {
             Ok((len, _)) => {
                 let received_at = Instant::now();
-                if let Some(key) = parse_shred_key(&buf[..len]) {
-                    let event = ShredEvent { source: source_id, key, received_at };
-                    if tx.try_send(event).is_err() {
-                        drops.inc(source_id);
+                match classifier.classify(&buf[..len]) {
+                    Outcome::Broken => drops.inc_broken(source_id),
+                    Outcome::Shred { key, validity } => {
+                        let event = ShredEvent { source: source_id, key, received_at, validity };
+                        if tx.try_send(event).is_err() {
+                            drops.inc_drop(source_id);
+                        }
                     }
                 }
             }

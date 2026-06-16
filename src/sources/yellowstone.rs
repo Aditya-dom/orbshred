@@ -9,7 +9,7 @@ use anyhow::Result;
 use futures::StreamExt;
 
 use crate::config::YellowstoneConfig;
-use crate::registry::{DropCounters, GrpcLatencyEvent, SlotEvent, SourceId};
+use crate::registry::{SourceCounters, GrpcLatencyEvent, SlotEvent, SourceId};
 
 pub mod proto {
     pub mod geyser {
@@ -29,7 +29,7 @@ pub async fn run(
     account_source_id: Option<SourceId>,
     tx: mpsc::Sender<SlotEvent>,
     grpc_tx: mpsc::Sender<GrpcLatencyEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
 ) -> Result<()> {
     tokio::spawn(async move {
@@ -68,7 +68,7 @@ async fn connect_and_stream(
     config: &YellowstoneConfig,
     tx: &mpsc::Sender<SlotEvent>,
     grpc_tx: &mpsc::Sender<GrpcLatencyEvent>,
-    drops: &DropCounters,
+    drops: &SourceCounters,
     cancel: &CancellationToken,
     source_id: SourceId,
     account_source_id: Option<SourceId>,
@@ -163,7 +163,7 @@ async fn connect_and_stream(
                                 received_at,
                             };
                             if tx.try_send(event).is_err() {
-                                drops.inc(source_id);
+                                drops.inc_drop(source_id);
                             }
                         }
                     }
@@ -191,7 +191,7 @@ async fn connect_and_stream(
                                     received_at,
                                 };
                                 if tx.try_send(slot_event).is_err() {
-                                    drops.inc(aid);
+                                    drops.inc_drop(aid);
                                 }
 
                                 // Emit gRPC overhead: find the latest entry delivered for this
@@ -213,7 +213,7 @@ async fn connect_and_stream(
                                             latency_ns: delta_ns,
                                         };
                                         if grpc_tx.try_send(grpc_event).is_err() {
-                                            drops.inc(aid);
+                                            drops.inc_drop(aid);
                                         }
                                     }
                                 }

@@ -8,16 +8,17 @@ use tracing::{debug, error, info, warn};
 use anyhow::Result;
 
 use crate::config::DoubleZeroConfig;
-use crate::registry::{DropCounters, ShredEvent, SourceId};
-use crate::shred::parse_shred_key;
+use crate::registry::{SourceCounters, ShredEvent, SourceId};
 use crate::sources::kernel_ts::ClockAnchor;
+use crate::validate::{Classifier, Outcome};
 
 pub async fn run(
     config: DoubleZeroConfig,
     source_id: SourceId,
     anchor: ClockAnchor,
+    classifier: Classifier,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
 ) -> Result<()> {
     let pin_cpu = config.pin_cpu;
@@ -98,6 +99,7 @@ pub async fn run(
             &std_socket,
             source_id,
             &anchor,
+            &classifier,
             &tx,
             &drops,
             &cancel,
@@ -189,8 +191,9 @@ fn run_dz_recv_loop(
     socket: &UdpSocket,
     source_id: SourceId,
     anchor: &ClockAnchor,
+    classifier: &Classifier,
     tx: &mpsc::Sender<ShredEvent>,
-    drops: &DropCounters,
+    drops: &SourceCounters,
     cancel: &CancellationToken,
     kernel_ts_enabled: bool,
     raw_count: &mut u64,
@@ -221,18 +224,23 @@ fn run_dz_recv_loop(
                             frame.len(), hex
                         );
                     }
-                    if let Some(key) = parse_shred_key(frame) {
-                        *parsed_count += 1;
-                        let event = ShredEvent {
-                            source: source_id,
-                            key,
-                            received_at: batch.timestamp(i, anchor),
-                        };
-                        if tx.try_send(event).is_err() {
-                            drops.inc(source_id);
+                    match classifier.classify(frame) {
+                        Outcome::Broken => {
+                            drops.inc_broken(source_id);
+                            debug!("DoubleZero: packet len={} did not parse as shred", frame.len());
                         }
-                    } else {
-                        debug!("DoubleZero: packet len={} did not parse as shred", frame.len());
+                        Outcome::Shred { key, validity } => {
+                            *parsed_count += 1;
+                            let event = ShredEvent {
+                                source: source_id,
+                                key,
+                                received_at: batch.timestamp(i, anchor),
+                                validity,
+                            };
+                            if tx.try_send(event).is_err() {
+                                drops.inc_drop(source_id);
+                            }
+                        }
                     }
                     if last_log.elapsed() >= Duration::from_secs(5) {
                         info!(
@@ -270,14 +278,18 @@ fn run_dz_recv_loop(
                         src, len, hex
                     );
                 }
-                if let Some(key) = parse_shred_key(&buf[..len]) {
-                    *parsed_count += 1;
-                    let event = ShredEvent { source: source_id, key, received_at };
-                    if tx.try_send(event).is_err() {
-                        drops.inc(source_id);
+                match classifier.classify(&buf[..len]) {
+                    Outcome::Broken => {
+                        drops.inc_broken(source_id);
+                        debug!("DoubleZero: packet len={} did not parse as shred", len);
                     }
-                } else {
-                    debug!("DoubleZero: packet len={} did not parse as shred", len);
+                    Outcome::Shred { key, validity } => {
+                        *parsed_count += 1;
+                        let event = ShredEvent { source: source_id, key, received_at, validity };
+                        if tx.try_send(event).is_err() {
+                            drops.inc_drop(source_id);
+                        }
+                    }
                 }
                 if last_log.elapsed() >= Duration::from_secs(5) {
                     info!(

@@ -15,10 +15,11 @@ mod shred;
 mod registry;
 mod stats;
 mod sources;
+mod validate;
 mod output;
 
 use config::Config;
-use registry::{DropCounters, GrpcLatencyEvent, Registry, ShredEvent, SlotEvent, SourceId};
+use registry::{SourceCounters, GrpcLatencyEvent, Registry, ShredEvent, SlotEvent, SourceId};
 use stats::compute_stats;
 use output::table::print_results;
 use output::logfile::write_log;
@@ -135,6 +136,19 @@ async fn main() -> Result<()> {
     let start_instant = registry.start_time;
     let clock_anchor = registry.clock_anchor;
 
+    // Shred classifier: structural validity always; cryptographic signature
+    // verification against the slot leader when the `verify` feature is built
+    // in AND a leader_pubkey is configured (diagnostic mode — you filter to one
+    // partner's leader slots, so every genuine shred must carry its signature).
+    let classifier = validate::Classifier::new(
+        if config.leader_pubkey.is_empty() { None } else { Some(config.leader_pubkey.as_str()) },
+    )?;
+    if classifier.verify_enabled() {
+        info!("Shred signature verification ENABLED against leader {}", config.leader_pubkey);
+    } else {
+        info!("Shred validity: structural only (signature verification off)");
+    }
+
     // Shared event channels. Bounded so that backpressure is visible:
     // when the aggregator can't keep up, sources increment their per-source
     // drop counter (reported in the final output) instead of silently
@@ -145,7 +159,7 @@ async fn main() -> Result<()> {
     let (shred_tx, mut shred_rx) = mpsc::channel::<ShredEvent>(SHRED_CHAN_CAP);
     let (slot_tx, mut slot_rx) = mpsc::channel::<SlotEvent>(SLOT_CHAN_CAP);
     let (grpc_tx, mut grpc_rx) = mpsc::channel::<GrpcLatencyEvent>(GRPC_CHAN_CAP);
-    let drops = DropCounters::new();
+    let drops = SourceCounters::new();
 
     // Sequential source ID assignment
     let mut next_id: u32 = 0;
@@ -165,7 +179,7 @@ async fn main() -> Result<()> {
         let name = source_name(&cfg.name, "Raw UDP", raw_udp_idx, total_raw_udp);
         let id = alloc_id();
         info!("Starting {} on {}", name, cfg.bind_addr);
-        sources::raw_udp::run(cfg.clone(), id, clock_anchor, shred_tx.clone(), drops.clone(), cancel.clone()).await?;
+        sources::raw_udp::run(cfg.clone(), id, clock_anchor, classifier.clone(), shred_tx.clone(), drops.clone(), cancel.clone()).await?;
         source_names.insert(id, name.clone());
         active_shred_sources.push((id, name));
         raw_udp_idx += 1;
@@ -204,6 +218,7 @@ async fn main() -> Result<()> {
             shred_id,
             entry_id,
             clock_anchor,
+            classifier.clone(),
             shred_tx.clone(),
             slot_tx.clone(),
             drops.clone(),
@@ -220,7 +235,7 @@ async fn main() -> Result<()> {
         let name = source_name(&cfg.name, "DoubleZero", dz_idx, total_dz);
         let id = alloc_id();
         info!("Starting {} ({}:{})", name, cfg.multicast_group, cfg.port);
-        sources::doublezero::run(cfg.clone(), id, clock_anchor, shred_tx.clone(), drops.clone(), cancel.clone()).await?;
+        sources::doublezero::run(cfg.clone(), id, clock_anchor, classifier.clone(), shred_tx.clone(), drops.clone(), cancel.clone()).await?;
         source_names.insert(id, name.clone());
         active_shred_sources.push((id, name));
         dz_idx += 1;
@@ -300,7 +315,7 @@ async fn main() -> Result<()> {
                 })
                 .collect();
 
-            sources::pcap::run(port, interface, recv_buf, routes, clock_anchor, pin_cpu, shred_tx.clone(), drops.clone(), cancel.clone()).await?;
+            sources::pcap::run(port, interface, recv_buf, routes, clock_anchor, classifier.clone(), pin_cpu, shred_tx.clone(), drops.clone(), cancel.clone()).await?;
         }
     }
 

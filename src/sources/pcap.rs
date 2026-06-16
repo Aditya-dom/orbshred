@@ -4,7 +4,8 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use anyhow::Result;
 
-use crate::registry::{DropCounters, ShredEvent, SourceId};
+use crate::registry::{SourceCounters, ShredEvent, SourceId};
+use crate::validate::Classifier;
 
 /// One routing entry per pcap source sharing a socket.
 /// The capture loop checks each packet against all routes and sends a ShredEvent
@@ -18,15 +19,17 @@ pub struct PcapRoute {
 
 /// Spawn a single AF_PACKET capture thread for the given port/interface,
 /// routing packets to one or more sources based on IP filters.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     port: u16,
     interface: String,
     recv_buf_size: usize,
     routes: Vec<PcapRoute>,
     anchor: crate::sources::kernel_ts::ClockAnchor,
+    classifier: Classifier,
     pin_cpu: Option<usize>,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
 ) -> Result<()> {
     #[cfg(target_os = "linux")]
@@ -38,7 +41,7 @@ pub async fn run(
                     Err(e) => tracing::warn!("pcap: failed to pin to CPU {}: {}", cpu, e),
                 }
             }
-            if let Err(e) = linux::capture_loop(port, &interface, recv_buf_size, &routes, anchor, &tx, &drops, &cancel) {
+            if let Err(e) = linux::capture_loop(port, &interface, recv_buf_size, &routes, anchor, &classifier, &tx, &drops, &cancel) {
                 tracing::error!("Raw packet capture error: {:#}", e);
             }
         });
@@ -46,7 +49,7 @@ pub async fn run(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (port, interface, recv_buf_size, routes, anchor, pin_cpu, tx, drops, cancel);
+        let _ = (port, interface, recv_buf_size, routes, anchor, classifier, pin_cpu, tx, drops, cancel);
         anyhow::bail!("Raw packet capture (AF_PACKET) is only supported on Linux")
     }
 }
@@ -60,8 +63,8 @@ mod linux {
     use tokio_util::sync::CancellationToken;
     use tracing::{info, warn};
 
-    use crate::registry::{DropCounters, ShredEvent};
-    use crate::shred::parse_shred_key;
+    use crate::registry::{SourceCounters, ShredEvent};
+    use crate::validate::{Classifier, Outcome};
     use super::PcapRoute;
 
     /// Return the offset of the IP header within an Ethernet frame, handling a
@@ -130,8 +133,9 @@ mod linux {
         recv_buf_size: usize,
         routes: &[PcapRoute],
         anchor: crate::sources::kernel_ts::ClockAnchor,
+        classifier: &Classifier,
         tx: &mpsc::Sender<ShredEvent>,
-        drops: &DropCounters,
+        drops: &SourceCounters,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
         let fd = unsafe {
@@ -295,19 +299,40 @@ mod linux {
 
             let src_ip = if has_any_filter { extract_src_ip(frame) } else { None };
 
-            if let Some(payload) = extract_udp_payload(frame) {
-                if let Some(key) = parse_shred_key(payload) {
-                    parsed_count += 1;
-                    for (i, route) in routes.iter().enumerate() {
-                        if route_matches(route, src_ip) {
-                            route_counts[i] += 1;
-                            let event = ShredEvent {
-                                source: route.source_id,
-                                key,
-                                received_at,
-                            };
-                            if tx.try_send(event).is_err() {
-                                drops.inc(route.source_id);
+            // The BPF filter guarantees only IPv4+UDP frames on the configured
+            // port reach here, so a frame that fails UDP-payload extraction is a
+            // malformed / truncated / fragmented packet *on the shred port* —
+            // i.e. an unusable shred. Classify it as Broken rather than dropping
+            // it silently, so per-source accounting stays complete.
+            let outcome = match extract_udp_payload(frame) {
+                Some(payload) => classifier.classify(payload),
+                None => Outcome::Broken,
+            };
+            {
+                match outcome {
+                    Outcome::Broken => {
+                        // Attribute the broken packet to every route whose IP
+                        // filter matches, mirroring how a valid shred routes.
+                        for route in routes.iter() {
+                            if route_matches(route, src_ip) {
+                                drops.inc_broken(route.source_id);
+                            }
+                        }
+                    }
+                    Outcome::Shred { key, validity } => {
+                        parsed_count += 1;
+                        for (i, route) in routes.iter().enumerate() {
+                            if route_matches(route, src_ip) {
+                                route_counts[i] += 1;
+                                let event = ShredEvent {
+                                    source: route.source_id,
+                                    key,
+                                    received_at,
+                                    validity,
+                                };
+                                if tx.try_send(event).is_err() {
+                                    drops.inc_drop(route.source_id);
+                                }
                             }
                         }
                     }
