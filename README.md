@@ -118,6 +118,13 @@ cargo build --release
 cargo build --release --features verify
 ```
 
+The `verify` feature pulls `solana-ledger`, which transitively builds `rocksdb`.
+That needs a C/C++ toolchain and `libclang` (the same prerequisite shreds-hub
+documents):
+- Debian/Ubuntu: `sudo apt install -y llvm-dev libclang-dev clang`
+- macOS: libclang ships with the Command Line Tools; if the build can't find it,
+  set `LIBCLANG_PATH=/Library/Developer/CommandLineTools/usr/lib`.
+
 With `verify` on and `leader_pubkey` set, the `Valid Win Rate` column reflects only shreds that cryptographically verify. **This is what answers "if you remove the invalid shreds, who actually wins the leader slot?"** — if a relay's raw win rate is high but its valid win rate is near zero, its lead was an artifact of counting invalid shreds, not a real path advantage.
 
 > `solana-ledger` is a heavy dependency (it builds a large slice of the agave tree). The `verify` feature is therefore opt-in; the default build stays lean and is what you want for pure latency benchmarking. The verification logic is the same one used inside `shreds-hub`, so it can also be run there directly.
