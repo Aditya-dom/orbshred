@@ -1,4 +1,5 @@
 pub mod affinity;
+pub mod udp_rx;
 pub mod bpf_filter;
 pub mod kernel_ts;
 pub mod raw_udp;

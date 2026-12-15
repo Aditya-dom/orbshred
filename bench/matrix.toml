@@ -1,0 +1,135 @@
+# Dev-server burst matrix (Phase 5). pps = total packets/s across all 3 receivers.
+# Loopback only: measures processing capacity, not Solana network latency.
+[bench]
+sources = 3
+base_port = 39100
+recv_buf_size = 8388608        # requested; effective value is capped by net.core.rmem_max
+shreds_per_slot = 1000
+retain_slots = 64              # bounded memory for long runs
+max_rss_mb = 2500              # scenario aborts above this
+rx_cpus = [8, 9, 10]           # used only when pin = true
+agg_cpu = 11
+gen_cpu = 7
+settle_ms = 500
+bootstrap_reps = 500
+
+# ── packet rate (burst 100, unpinned) ─────────────────────────────────────────
+[[scenario]]
+name = "rate_10k"
+pps = 10000
+burst = 100
+duration_secs = 15
+[[scenario]]
+name = "rate_50k"
+pps = 50000
+burst = 100
+duration_secs = 15
+[[scenario]]
+name = "rate_100k"
+pps = 100000
+burst = 100
+duration_secs = 15
+[[scenario]]
+name = "rate_250k"
+pps = 250000
+burst = 100
+duration_secs = 15
+[[scenario]]
+name = "rate_500k"
+pps = 500000
+burst = 100
+duration_secs = 15
+
+# ── burst size (100k pps) ─────────────────────────────────────────────────────
+[[scenario]]
+name = "burst_10"
+pps = 100000
+burst = 10
+duration_secs = 15
+[[scenario]]
+name = "burst_1k"
+pps = 100000
+burst = 1000
+duration_secs = 15
+[[scenario]]
+name = "burst_10k"
+pps = 100000
+burst = 10000
+duration_secs = 15
+
+# ── CPU affinity (burst 1k) ───────────────────────────────────────────────────
+[[scenario]]
+name = "unpinned_250k_b1k"
+pps = 250000
+burst = 1000
+duration_secs = 15
+[[scenario]]
+name = "pinned_250k_b1k"
+pps = 250000
+burst = 1000
+duration_secs = 15
+pin = true
+[[scenario]]
+name = "unpinned_500k_b1k"
+pps = 500000
+burst = 1000
+duration_secs = 15
+[[scenario]]
+name = "pinned_500k_b1k"
+pps = 500000
+burst = 1000
+duration_secs = 15
+pin = true
+
+# ── channel capacity (500k pps, burst 10k) ────────────────────────────────────
+[[scenario]]
+name = "cap_1k_500k_b10k"
+pps = 500000
+burst = 10000
+duration_secs = 15
+channel_capacity = 1024
+[[scenario]]
+name = "cap_8k_500k_b10k"
+pps = 500000
+burst = 10000
+duration_secs = 15
+channel_capacity = 8192
+[[scenario]]
+name = "cap_64k_500k_b10k"
+pps = 500000
+burst = 10000
+duration_secs = 15
+channel_capacity = 65536
+
+# ── consumer speed ────────────────────────────────────────────────────────────
+[[scenario]]
+name = "throttled_consumer_100k"
+pps = 100000
+burst = 100
+duration_secs = 15
+consumer_delay_ns = 20000      # ~50k events/s ceiling: channel drops expected
+
+# ── parser errors ─────────────────────────────────────────────────────────────
+[[scenario]]
+name = "malformed_1pct_50k"
+pps = 50000
+burst = 100
+duration_secs = 15
+malformed_rate = 0.01
+
+# ── runtime (100k pps, burst 100): 1, 5, 15 minutes ──────────────────────────
+[[scenario]]
+name = "soak_1min_100k"
+pps = 100000
+burst = 100
+duration_secs = 60
+[[scenario]]
+name = "soak_5min_100k"
+pps = 100000
+burst = 100
+duration_secs = 300
+[[scenario]]
+name = "soak_15min_100k"
+pps = 100000
+burst = 100
+duration_secs = 900

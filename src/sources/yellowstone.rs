@@ -9,7 +9,8 @@ use anyhow::Result;
 use futures::StreamExt;
 
 use crate::config::YellowstoneConfig;
-use crate::registry::{DropCounters, GrpcLatencyEvent, SlotEvent, SourceId};
+use crate::clock::{ClockDomain, ClockSync};
+use crate::registry::{SourceCounters, GrpcLatencyEvent, SlotEvent, SourceId};
 
 pub mod proto {
     pub mod geyser {
@@ -29,8 +30,9 @@ pub async fn run(
     account_source_id: Option<SourceId>,
     tx: mpsc::Sender<SlotEvent>,
     grpc_tx: mpsc::Sender<GrpcLatencyEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
+    clock: ClockSync,
 ) -> Result<()> {
     tokio::spawn(async move {
         loop {
@@ -38,7 +40,7 @@ pub async fn run(
                 break;
             }
 
-            match connect_and_stream(&config, &tx, &grpc_tx, &drops, &cancel, source_id, account_source_id).await {
+            match connect_and_stream(&config, &tx, &grpc_tx, &drops, &cancel, source_id, account_source_id, &clock).await {
                 Ok(()) => break,
                 Err(e) => {
                     warn!("Yellowstone stream error: {}, reconnecting...", e);
@@ -64,14 +66,16 @@ struct EntryRecord {
     received_at: Instant,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_stream(
     config: &YellowstoneConfig,
     tx: &mpsc::Sender<SlotEvent>,
     grpc_tx: &mpsc::Sender<GrpcLatencyEvent>,
-    drops: &DropCounters,
+    drops: &SourceCounters,
     cancel: &CancellationToken,
     source_id: SourceId,
     account_source_id: Option<SourceId>,
+    clock: &ClockSync,
 ) -> anyhow::Result<()> {
     let channel = Channel::from_shared(config.endpoint.clone())?
         .connect()
@@ -154,16 +158,18 @@ async fn connect_and_stream(
         match msg {
             Some(Ok(update)) => {
                 let received_at = Instant::now();
+                let t_ns = clock.now_t();
                 match update.update_oneof {
                     Some(UpdateOneof::Slot(slot_update)) => {
                         if slot_update.status == SlotStatus::SlotFirstShredReceived as i32 {
                             let event = SlotEvent {
                                 source: source_id,
                                 slot: slot_update.slot,
-                                received_at,
+                                t_ns,
+                                domain: ClockDomain::USER,
                             };
                             if tx.try_send(event).is_err() {
-                                drops.inc(source_id);
+                                drops.inc_drop(source_id);
                             }
                         }
                     }
@@ -188,10 +194,11 @@ async fn connect_and_stream(
                                 let slot_event = SlotEvent {
                                     source: aid,
                                     slot: acct_update.slot,
-                                    received_at,
+                                    t_ns,
+                                    domain: ClockDomain::USER,
                                 };
                                 if tx.try_send(slot_event).is_err() {
-                                    drops.inc(aid);
+                                    drops.inc_drop(aid);
                                 }
 
                                 // Emit gRPC overhead: find the latest entry delivered for this
@@ -213,7 +220,7 @@ async fn connect_and_stream(
                                             latency_ns: delta_ns,
                                         };
                                         if grpc_tx.try_send(grpc_event).is_err() {
-                                            drops.inc(aid);
+                                            drops.inc_drop(aid);
                                         }
                                     }
                                 }

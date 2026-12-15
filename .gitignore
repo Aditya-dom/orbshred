@@ -20,6 +20,9 @@ venv/
 __pycache__/
 *.pyc
 
+# Generated benchmark output snapshots (re-runnable; don't commit stale data)
+analysis/*.csv
+
 # OS / editor cruft
 .DS_Store
 Thumbs.db
@@ -30,3 +33,4 @@ Thumbs.db
 # Claude / agent artifacts
 .claude/
 solana
+analysis

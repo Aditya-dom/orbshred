@@ -1,0 +1,33 @@
+# Synthetic captures with known ground truth (orbshred synth -c bench/synth.toml -o out/).
+# Three delivery paths; truth.json gives the expected paired mean Δ per pair.
+seed = 42
+slots = 300
+data_per_slot = 64
+code_per_slot = 64
+
+[[source]]
+name = "fast"
+port = 8001
+jitter_us = 3.0
+slot_shift_sd_us = 15.0        # per-slot common shift: within-slot correlation
+
+[[source]]
+name = "relay"
+port = 8002
+delay_us = 40.0
+jitter_us = 6.0
+slot_shift_sd_us = 15.0
+leader_extra_us = { LeaderC = 50.0 }
+congestion_extra_us = 20.0     # extra delay in the busiest third of slots
+
+[[source]]
+name = "lossy"
+port = 8003
+delay_us = 10.0
+jitter_us = 4.0
+slot_shift_sd_us = 15.0
+loss = 0.05
+dup = 0.02
+reorder = 0.01
+malformed = 0.005
+quantize_ns = 1000             # µs-resolution capture: creates exact ties

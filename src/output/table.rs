@@ -61,10 +61,16 @@ struct WinRow {
     source: String,
     #[tabled(rename = "Won First")]
     wins: String,
+    #[tabled(rename = "Tied First")]
+    ties: String,
     #[tabled(rename = "Total Received")]
     total_received: String,
     #[tabled(rename = "Win Rate")]
     win_rate: String,
+    #[tabled(rename = "Valid Won")]
+    valid_wins: String,
+    #[tabled(rename = "Valid Win Rate")]
+    valid_win_rate: String,
 }
 
 #[derive(Tabled)]
@@ -81,6 +87,10 @@ struct CoverageRow {
     missed: String,
     #[tabled(rename = "Drops")]
     drops: String,
+    #[tabled(rename = "Broken")]
+    broken: String,
+    #[tabled(rename = "Invalid %")]
+    invalid_pct: String,
 }
 
 #[derive(Tabled)]
@@ -206,7 +216,7 @@ pub fn print_results(stats: &BenchmarkStats, start_time: chrono::DateTime<chrono
     println!();
 
     // First-arrival wins — sorted by most wins descending
-    println!("FIRST ARRIVAL WINS  (which source received each shred first)");
+    println!("FIRST ARRIVAL WINS  (strictly first; equal earliest timestamps are counted as ties)");
     let mut win_data: Vec<(u64, WinRow)> = stats
         .sources
         .iter()
@@ -216,11 +226,19 @@ pub fn print_results(stats: &BenchmarkStats, start_time: chrono::DateTime<chrono
             } else {
                 "N/A".to_string()
             };
+            let valid_rate = if s.valid_received > 0 {
+                format!("{:.1}%", s.valid_wins as f64 / s.valid_received as f64 * 100.0)
+            } else {
+                "N/A".to_string()
+            };
             (s.wins, WinRow {
                 source: s.name.clone(),
                 wins: num_fmt(s.wins),
+                ties: num_fmt(s.ties),
                 total_received: num_fmt(s.received),
                 win_rate: rate,
+                valid_wins: num_fmt(s.valid_wins),
+                valid_win_rate: valid_rate,
             })
         })
         .collect();
@@ -235,6 +253,15 @@ pub fn print_results(stats: &BenchmarkStats, start_time: chrono::DateTime<chrono
         .sources
         .iter()
         .map(|s| {
+            // Packet-level invalid rate: broken packets + signature-invalid
+            // arrivals, over all packets the source produced (broken + arrivals).
+            let packets = s.broken + s.arrivals_total;
+            let invalid = s.broken + s.arrivals_total.saturating_sub(s.arrivals_valid);
+            let invalid_pct = if packets > 0 {
+                format!("{:.1}%", invalid as f64 / packets as f64 * 100.0)
+            } else {
+                "N/A".to_string()
+            };
             (s.received, CoverageRow {
                 source: s.name.clone(),
                 received: num_fmt(s.received),
@@ -242,6 +269,8 @@ pub fn print_results(stats: &BenchmarkStats, start_time: chrono::DateTime<chrono
                 dupes: num_fmt(s.dupes),
                 missed: num_fmt(s.missed),
                 drops: num_fmt(s.drops),
+                broken: num_fmt(s.broken),
+                invalid_pct,
             })
         })
         .collect();

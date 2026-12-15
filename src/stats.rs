@@ -1,24 +1,42 @@
-use std::time::Instant;
-use crate::registry::{DropCounters, Registry, SourceId};
-use crate::shred::ShredType;
+use crate::registry::{SourceCounters, Registry, SourceId};
+use crate::shred::{ShredType, Validity};
 
 /// Stats for a shred-level source (Raw UDP, Jito UDP, DoubleZero, …)
 #[derive(Debug, Default)]
 pub struct SourceStats {
     pub id: SourceId,
     pub name: String,
+    /// Distinct shred keys delivered (≥1 structurally-valid arrival).
     pub received: u64,
     pub data_shreds: u64,
     pub code_shreds: u64,
+    /// Raw first-arrival wins: this source's earliest arrival for a shred was
+    /// strictly earlier than every other source's (any validity).
     pub wins: u64,
+    /// Shreds where this source's earliest arrival equalled the earliest
+    /// arrival of at least one other source (shared first place).
+    pub ties: u64,
     pub missed: u64,
     pub dupes: u64,
-    /// Events the source produced but could not enqueue because the bounded
-    /// aggregator channel was full. A non-zero value means the registry was
-    /// momentarily behind and the source's true production rate is undercounted.
+    /// Events dropped to bounded-channel backpressure (see registry).
     pub drops: u64,
+    /// Packets rejected as structurally broken (not a well-formed shred).
+    pub broken: u64,
+    /// Total arrivals (incl. dupes) from this source across all shreds.
+    pub arrivals_total: u64,
+    /// Of `arrivals_total`, those whose validity is `Valid`.
+    pub arrivals_valid: u64,
+    /// Distinct shred keys where this source delivered ≥1 `Valid` arrival
+    /// (denominator for the valid-only win rate).
+    pub valid_received: u64,
+    /// Valid-only first-arrival wins: among shreds that had any valid arrival,
+    /// this source's earliest *valid* arrival was strictly the earliest valid
+    /// arrival. This is the win rate with invalid shreds removed.
+    pub valid_wins: u64,
     /// Latency deltas in nanoseconds (vs global first arrival)
     pub latency_ns: Vec<u64>,
+    /// Deltas that came out negative (must stay 0; see registry).
+    pub negative_deltas: u64,
 }
 
 /// Stats for an entry/slot-level source (Yellowstone, Jito gRPC entries)
@@ -27,6 +45,8 @@ pub struct EntrySourceStats {
     pub id: SourceId,
     pub name: String,
     pub slots_seen: u64,
+    /// Slots where the entry event arrived before any shred source's first shred.
+    pub before_first_shred: u64,
     /// See [`SourceStats::drops`].
     pub drops: u64,
     /// Latency vs first shred arrival for same slot (nanoseconds)
@@ -105,7 +125,7 @@ pub fn compute_stats(
     registry: &Registry,
     active_shred_sources: &[(SourceId, String)],
     active_entry_sources: &[(SourceId, String)],
-    drops: &DropCounters,
+    drops: &SourceCounters,
     duration_secs: f64,
 ) -> BenchmarkStats {
     let total_unique_shreds = registry.shreds.len() as u64;
@@ -127,7 +147,8 @@ pub fn compute_stats(
         .map(|(id, name)| SourceStats {
             id: *id,
             name: name.clone(),
-            drops: drops.get(*id),
+            drops: drops.get_drops(*id),
+            broken: drops.get_broken(*id),
             ..Default::default()
         })
         .collect();
@@ -136,33 +157,58 @@ pub fn compute_stats(
         let key = entry.key();
         let rec = entry.value();
 
-        for stats in &mut source_stats {
-            let arrivals_from_source: Vec<Instant> = rec
-                .arrivals
-                .iter()
-                .filter(|(src, _)| *src == stats.id)
-                .map(|(_, t)| *t)
-                .collect();
+        // Earliest arrival per source (any validity) and earliest valid one.
+        let mut first_any: Vec<Option<i64>> = vec![None; source_stats.len()];
+        let mut first_valid: Vec<Option<i64>> = vec![None; source_stats.len()];
+        let mut counts: Vec<(u64, u64)> = vec![(0, 0); source_stats.len()];
+        for a in &rec.arrivals {
+            let Some(i) = source_stats.iter().position(|s| s.id == a.source) else { continue };
+            first_any[i] = Some(first_any[i].map_or(a.t_ns, |t| t.min(a.t_ns)));
+            counts[i].0 += 1;
+            if a.validity == Validity::Valid {
+                counts[i].1 += 1;
+                first_valid[i] = Some(first_valid[i].map_or(a.t_ns, |t| t.min(a.t_ns)));
+            }
+        }
+        let n_at = |v: &Vec<Option<i64>>, t: i64| v.iter().filter(|x| **x == Some(t)).count();
+        let global_valid = first_valid.iter().flatten().min().copied();
 
-            if arrivals_from_source.is_empty() {
+        for (i, stats) in source_stats.iter_mut().enumerate() {
+            let Some(mine) = first_any[i] else {
                 stats.missed += 1;
                 continue;
-            }
-
-            let first = *arrivals_from_source.iter().min().unwrap();
+            };
+            stats.arrivals_total += counts[i].0;
+            stats.arrivals_valid += counts[i].1;
             stats.received += 1;
             match key.shred_type {
                 ShredType::Data => stats.data_shreds += 1,
                 ShredType::Code => stats.code_shreds += 1,
             }
-            if arrivals_from_source.len() > 1 {
-                stats.dupes += (arrivals_from_source.len() - 1) as u64;
+            if counts[i].0 > 1 {
+                stats.dupes += counts[i].0 - 1;
             }
-            let delta = first.duration_since(rec.first_seen).as_nanos() as u64;
+            // first_t is the minimum over all arrivals, so delta >= 0 by
+            // construction (registry ordering fix). Guard anyway: a negative
+            // value would be a bug, and is clamped AND counted, never hidden.
+            let delta = mine - rec.first_t;
+            if delta < 0 {
+                stats.negative_deltas += 1;
+            }
+            stats.latency_ns.push(delta.max(0) as u64);
             if delta == 0 {
-                stats.wins += 1;
+                if n_at(&first_any, mine) == 1 {
+                    stats.wins += 1;
+                } else {
+                    stats.ties += 1;
+                }
             }
-            stats.latency_ns.push(delta);
+            if let Some(mv) = first_valid[i] {
+                stats.valid_received += 1;
+                if global_valid == Some(mv) && n_at(&first_valid, mv) == 1 {
+                    stats.valid_wins += 1;
+                }
+            }
         }
     }
 
@@ -175,7 +221,8 @@ pub fn compute_stats(
                 id: *id,
                 name: name.clone(),
                 slots_seen: 0,
-                drops: drops.get(*id),
+                before_first_shred: 0,
+                drops: drops.get_drops(*id),
                 latency_ns: vec![],
             })
             .collect(),
@@ -183,19 +230,18 @@ pub fn compute_stats(
 
     for slot_entry in registry.slots.iter() {
         let rec = slot_entry.value();
+        let Some(first_shred_t) = rec.first_shred_t else { continue };
         for entry_stats in &mut slot_stats.entry_sources {
-            if let Some(&(_, arrival)) = rec
-                .entry_arrivals
-                .iter()
-                .find(|(s, _)| *s == entry_stats.id)
-            {
+            if let Some(&(_, arrival, _)) = rec.entry_arrivals.iter().find(|(s, _, _)| *s == entry_stats.id) {
                 entry_stats.slots_seen += 1;
-                let delta = if arrival >= rec.first_shred_at {
-                    arrival.duration_since(rec.first_shred_at).as_nanos() as u64
-                } else {
-                    0
-                };
-                entry_stats.latency_ns.push(delta);
+                // An entry event can precede the first shred we saw (the
+                // validator may sit closer to the leader); clamp to 0 and
+                // count it rather than wrapping.
+                let d = arrival - first_shred_t;
+                if d < 0 {
+                    entry_stats.before_first_shred += 1;
+                }
+                entry_stats.latency_ns.push(d.max(0) as u64);
             }
         }
     }

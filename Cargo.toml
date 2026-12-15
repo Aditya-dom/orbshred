@@ -14,6 +14,14 @@ categories = ["command-line-utilities", "network-programming"]
 name = "orbshred"
 path = "src/main.rs"
 
+[features]
+default = []
+# Cryptographic shred validity: verify each shred's Ed25519 signature against
+# the slot leader (the `leader_pubkey` config). Pulls in agave's `solana-ledger`
+# (the same crate `shreds-hub` builds against) for Merkle-root reconstruction —
+# a heavy dependency, so it is opt-in. Without it, validity is structural only.
+verify = ["dep:solana-ledger", "dep:solana-pubkey"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -42,7 +50,15 @@ tokio-util = { version = "0.7", features = ["full"] }
 libc = "0.2"
 ed25519-dalek = "2"
 bs58 = "0.5"
-reqwest = { version = "0.12", features = ["json"] }
+# rustls + OS root store (same TLS stack tonic uses): no OpenSSL system dependency.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+# Input / configuration / result hashes in reports (already in the lockfile via ed25519-dalek).
+sha2 = "0.10"
+
+# Optional — only compiled with `--features verify`. Pinned to the same agave
+# fork shreds-hub uses so the shred wire format / verify() semantics match.
+solana-ledger = { git = "https://github.com/nuel77/agave", branch = "xdp-read-dev", features = ["agave-unstable-api"], optional = true }
+solana-pubkey = { version = "4.0.0", default-features = false, optional = true }
 
 [build-dependencies]
 tonic-build = "0.12"

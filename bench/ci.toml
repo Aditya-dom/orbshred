@@ -1,0 +1,21 @@
+# Tiny loopback bench for CI smoke (a few seconds).
+[bench]
+sources = 3
+base_port = 39100
+retain_slots = 64
+max_rss_mb = 1500
+bootstrap_reps = 200
+
+[[scenario]]
+name = "ci_20k_b100"
+pps = 20000
+burst = 100
+duration_secs = 3
+
+[[scenario]]
+name = "ci_throttled_consumer"
+pps = 20000
+burst = 1000
+duration_secs = 3
+channel_capacity = 1024
+consumer_delay_ns = 100000

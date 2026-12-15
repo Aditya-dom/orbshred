@@ -1,5 +1,5 @@
 use std::net::UdpSocket;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::{Channel, ClientTlsConfig};
@@ -10,8 +10,10 @@ use chrono::{DateTime, TimeZone, Utc};
 use ed25519_dalek::Signer;
 
 use crate::config::JitoConfig;
-use crate::registry::{DropCounters, ShredEvent, SlotEvent, SourceId};
-use crate::shred::parse_shred_key;
+use crate::registry::{SourceCounters, ShredEvent, SlotEvent, SourceId};
+use crate::clock::{ClockDomain, ClockSync};
+use crate::sources::udp_rx::{self, RxCtx};
+use crate::validate::Classifier;
 
 pub mod proto {
     // shared must be declared as a sibling so generated code resolves super::shared::Socket
@@ -60,10 +62,11 @@ pub async fn run(
     config: JitoConfig,
     shred_source_id: SourceId,
     entry_source_id: SourceId,
-    anchor: crate::sources::kernel_ts::ClockAnchor,
+    clock: ClockSync,
+    classifier: Classifier,
     shred_tx: mpsc::Sender<ShredEvent>,
     slot_tx: mpsc::Sender<SlotEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
     cancel: CancellationToken,
 ) -> Result<()> {
     // Direct block engine mode
@@ -71,9 +74,11 @@ pub async fn run(
         let cfg = config.clone();
         let tx = shred_tx.clone();
         let drops_clone = drops.clone();
+        let classifier_clone = classifier.clone();
         let cancel_clone = cancel.clone();
+        let clock_d = clock.clone();
         tokio::spawn(async move {
-            if let Err(e) = run_direct_mode(cfg, tx, drops_clone, cancel_clone, shred_source_id, anchor).await {
+            if let Err(e) = run_direct_mode(cfg, tx, drops_clone, classifier_clone, cancel_clone, shred_source_id, clock_d).await {
                 error!("Jito direct mode error: {:#}", e);
             }
         });
@@ -84,8 +89,10 @@ pub async fn run(
         let addr = config.proxy_udp_addr.clone();
         let tx = shred_tx.clone();
         let drops_clone = drops.clone();
+        let classifier_clone = classifier.clone();
         let cancel_clone = cancel.clone();
         let pin_cpu = config.pin_cpu;
+        let clock_p = clock.clone();
         tokio::task::spawn_blocking(move || {
             if let Some(cpu) = pin_cpu {
                 match crate::sources::affinity::pin_current_thread(cpu) {
@@ -93,7 +100,7 @@ pub async fn run(
                     Err(e) => warn!("Jito proxy UDP: failed to pin to CPU {}: {}", cpu, e),
                 }
             }
-            udp_listener(&addr, tx, drops_clone, cancel_clone, shred_source_id, anchor, "Jito proxy UDP");
+            udp_listener(&addr, tx, drops_clone, classifier_clone, cancel_clone, shred_source_id, clock_p, "Jito proxy UDP");
         });
     }
 
@@ -102,10 +109,11 @@ pub async fn run(
         let addr = config.proxy_grpc_addr.clone();
         let drops_clone = drops.clone();
         let cancel_clone = cancel.clone();
+        let clock_g = clock.clone();
         tokio::spawn(async move {
             loop {
                 if cancel_clone.is_cancelled() { break; }
-                match run_grpc_entries(&addr, &slot_tx, &drops_clone, &cancel_clone, entry_source_id).await {
+                match run_grpc_entries(&addr, &slot_tx, &drops_clone, &cancel_clone, entry_source_id, &clock_g).await {
                     Ok(()) => break,
                     Err(e) => {
                         warn!("Jito gRPC entries error: {:#}, reconnecting...", e);
@@ -123,13 +131,15 @@ pub async fn run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_direct_mode(
     config: JitoConfig,
     shred_tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
+    classifier: Classifier,
     cancel: CancellationToken,
     shred_source_id: SourceId,
-    anchor: crate::sources::kernel_ts::ClockAnchor,
+    clock: ClockSync,
 ) -> Result<()> {
     let keypair = load_keypair(&config.auth_keypair_path)
         .context("Failed to load Jito auth keypair")?;
@@ -153,6 +163,7 @@ async fn run_direct_mode(
         let addr = config.udp_bind_addr.clone();
         let tx = shred_tx.clone();
         let drops_clone = drops.clone();
+        let classifier_clone = classifier.clone();
         let cancel_clone = cancel.clone();
         let pin_cpu = config.pin_cpu;
         tokio::task::spawn_blocking(move || {
@@ -162,7 +173,7 @@ async fn run_direct_mode(
                     Err(e) => warn!("Jito direct UDP: failed to pin to CPU {}: {}", cpu, e),
                 }
             }
-            udp_listener(&addr, tx, drops_clone, cancel_clone, shred_source_id, anchor, "Jito direct UDP");
+            udp_listener(&addr, tx, drops_clone, classifier_clone, cancel_clone, shred_source_id, clock, "Jito direct UDP");
         });
     } else {
         warn!("Jito direct mode: udp_bind_addr not set — shreds will be sent by Jito but not captured");
@@ -177,130 +188,33 @@ async fn run_direct_mode(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-const JITO_RECV_BATCH_SIZE: usize = 64;
-
+#[allow(clippy::too_many_arguments)]
 fn udp_listener(
     bind_addr: &str,
     tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
+    drops: SourceCounters,
+    classifier: Classifier,
     cancel: CancellationToken,
     source: SourceId,
-    anchor: crate::sources::kernel_ts::ClockAnchor,
+    clock: ClockSync,
     label: &str,
 ) {
     let socket = match UdpSocket::bind(bind_addr) {
         Ok(s) => s,
         Err(e) => { error!("{}: bind failed on {}: {}", label, bind_addr, e); return; }
     };
-    socket.set_read_timeout(Some(Duration::from_millis(100))).ok();
-    let kernel_ts_enabled = enable_kernel_ts_on_udp(&socket);
-    info!(
-        "{} listener started on {} ({})",
-        label,
-        bind_addr,
-        if kernel_ts_enabled { "kernel timestamps, batched recvmmsg" } else { "userland timestamps" }
-    );
-    udp_recv_loop(&socket, source, tx, drops, &anchor, &cancel, kernel_ts_enabled, label);
-    info!("{} listener stopped", label);
+    let ctx = RxCtx {
+        source,
+        label: label.to_string(),
+        clock,
+        classifier,
+        tx,
+        counters: drops.get(source),
+        cancel,
+        dump_first_packet: false,
+    };
+    udp_rx::run(&socket, &ctx);
 }
-
-#[cfg(target_os = "linux")]
-fn udp_recv_loop(
-    socket: &UdpSocket,
-    source: SourceId,
-    tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
-    anchor: &crate::sources::kernel_ts::ClockAnchor,
-    cancel: &CancellationToken,
-    kernel_ts_enabled: bool,
-    label: &str,
-) {
-    use std::os::unix::io::AsRawFd;
-    let fd = socket.as_raw_fd();
-    if kernel_ts_enabled {
-        let mut batch = crate::sources::kernel_ts::BatchRecv::new(JITO_RECV_BATCH_SIZE, 1280);
-        loop {
-            if cancel.is_cancelled() { break; }
-            match batch.recvmmsg(fd) {
-                Ok(0) => continue,
-                Ok(n) => for i in 0..n {
-                    let frame = batch.frame(i);
-                    if let Some(key) = parse_shred_key(frame) {
-                        let event = ShredEvent {
-                            source,
-                            key,
-                            received_at: batch.timestamp(i, anchor),
-                        };
-                        if tx.try_send(event).is_err() {
-                            drops.inc(source);
-                        }
-                    }
-                },
-                Err(e) => warn!("{} recvmmsg error: {}", label, e),
-            }
-        }
-    } else {
-        single_udp_loop(socket, source, tx, drops, cancel, label);
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn udp_recv_loop(
-    socket: &UdpSocket,
-    source: SourceId,
-    tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
-    _anchor: &crate::sources::kernel_ts::ClockAnchor,
-    cancel: &CancellationToken,
-    _kernel_ts_enabled: bool,
-    label: &str,
-) {
-    single_udp_loop(socket, source, tx, drops, cancel, label);
-}
-
-fn single_udp_loop(
-    socket: &UdpSocket,
-    source: SourceId,
-    tx: mpsc::Sender<ShredEvent>,
-    drops: DropCounters,
-    cancel: &CancellationToken,
-    label: &str,
-) {
-    let mut buf = vec![0u8; 1280];
-    loop {
-        if cancel.is_cancelled() { break; }
-        match socket.recv_from(&mut buf) {
-            Ok((len, _)) => {
-                let received_at = Instant::now();
-                if let Some(key) = parse_shred_key(&buf[..len]) {
-                    let event = ShredEvent { source, key, received_at };
-                    if tx.try_send(event).is_err() {
-                        drops.inc(source);
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-                  || e.kind() == std::io::ErrorKind::TimedOut => {}
-            Err(e) => warn!("{} recv error: {}", label, e),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn enable_kernel_ts_on_udp(socket: &UdpSocket) -> bool {
-    use std::os::unix::io::AsRawFd;
-    match crate::sources::kernel_ts::enable_kernel_timestamps(socket.as_raw_fd()) {
-        Ok(()) => true,
-        Err(e) => {
-            warn!("Jito UDP: SO_TIMESTAMPNS unavailable, using userland timestamps: {}", e);
-            false
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn enable_kernel_ts_on_udp(_socket: &UdpSocket) -> bool { false }
 
 async fn authenticate(channel: Channel, keypair: &[u8; 64]) -> Result<TokenPair> {
     let pubkey = &keypair[32..64];
@@ -429,9 +343,10 @@ async fn try_refresh(channel: Channel, tokens: &TokenPair, keypair: &[u8; 64]) -
 async fn run_grpc_entries(
     addr: &str,
     tx: &mpsc::Sender<SlotEvent>,
-    drops: &DropCounters,
+    drops: &SourceCounters,
     cancel: &CancellationToken,
     source_id: SourceId,
+    clock: &ClockSync,
 ) -> anyhow::Result<()> {
     let channel = Channel::from_shared(addr.to_string())?.connect().await?;
     let mut client = ShredstreamProxyClient::new(channel);
@@ -450,10 +365,11 @@ async fn run_grpc_entries(
                 let event = SlotEvent {
                     source: source_id,
                     slot: entry.slot,
-                    received_at: Instant::now(),
+                    t_ns: clock.now_t(),
+                    domain: ClockDomain::USER,
                 };
                 if tx.try_send(event).is_err() {
-                    drops.inc(source_id);
+                    drops.inc_drop(source_id);
                 }
             }
             Some(Err(e)) => return Err(e.into()),
