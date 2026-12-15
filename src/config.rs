@@ -28,6 +28,82 @@ pub struct Config {
     pub sources: SourcesConfig,
     #[serde(default)]
     pub output: OutputConfig,
+    #[serde(default)]
+    pub analysis: AnalysisSection,
+    #[serde(default)]
+    pub pipeline: PipelineSection,
+    #[serde(default)]
+    pub clock: ClockSection,
+}
+
+/// `[analysis]` — paired statistics settings (shared by live and replay).
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct AnalysisSection {
+    /// Slot-cluster bootstrap replications (default 10000).
+    #[serde(default)]
+    pub bootstrap_reps: Option<u32>,
+    #[serde(default)]
+    pub sign_flip_reps: Option<u32>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub ci_level: Option<f64>,
+    #[serde(default)]
+    pub min_slot_obs: Option<usize>,
+    /// Bootstrap worker threads (0 = all cores). Does not change results.
+    #[serde(default)]
+    pub threads: Option<usize>,
+    /// JSON file `{ "<slot>": "<leader>" }` for the by-leader split.
+    /// Live runs with `rpc_url` set fetch the schedule instead.
+    #[serde(default)]
+    pub leader_schedule: String,
+}
+
+impl AnalysisSection {
+    pub fn to_cfg(&self) -> crate::paired::AnalysisCfg {
+        let d = crate::paired::AnalysisCfg::default();
+        crate::paired::AnalysisCfg {
+            bootstrap_reps: self.bootstrap_reps.unwrap_or(d.bootstrap_reps),
+            sign_flip_reps: self.sign_flip_reps.unwrap_or(d.sign_flip_reps),
+            seed: self.seed.unwrap_or(d.seed),
+            ci_level: self.ci_level.unwrap_or(d.ci_level),
+            min_slot_obs: self.min_slot_obs.unwrap_or(d.min_slot_obs),
+            threads: self.threads.unwrap_or(d.threads),
+        }
+    }
+}
+
+/// `[pipeline]` — aggregator channel and placement.
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct PipelineSection {
+    #[serde(default)]
+    pub shred_channel_capacity: Option<usize>,
+    /// Keep only the newest N slots in memory (unbounded by default).
+    #[serde(default)]
+    pub retain_slots: Option<u64>,
+    #[serde(default)]
+    pub aggregator_cpu: Option<usize>,
+}
+
+impl PipelineSection {
+    pub fn to_cfg(&self) -> crate::pipeline::PipelineCfg {
+        let d = crate::pipeline::PipelineCfg::default();
+        crate::pipeline::PipelineCfg {
+            shred_capacity: self.shred_channel_capacity.unwrap_or(d.shred_capacity),
+            pin_cpu: self.aggregator_cpu,
+            retain_slots: self.retain_slots,
+            ..d
+        }
+    }
+}
+
+/// `[clock]` — discontinuity monitor.
+#[derive(Debug, Deserialize, Default, Clone)]
+pub struct ClockSection {
+    #[serde(default)]
+    pub monitor_interval_ms: Option<u64>,
+    #[serde(default)]
+    pub step_threshold_ns: Option<i64>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -155,8 +231,13 @@ pub struct YellowstoneConfig {
     pub account_name: String,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize, Default, Clone)]
 pub struct OutputConfig {
     #[serde(default)]
     pub log_file: String,
+    /// Report path prefix: writes `<prefix>.json` and `<prefix>.md`.
+    #[serde(default)]
+    pub report: String,
+    #[serde(default)]
+    pub experiment_id: String,
 }

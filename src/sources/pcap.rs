@@ -25,7 +25,7 @@ pub async fn run(
     interface: String,
     recv_buf_size: usize,
     routes: Vec<PcapRoute>,
-    anchor: crate::sources::kernel_ts::ClockAnchor,
+    clock: crate::clock::ClockSync,
     classifier: Classifier,
     pin_cpu: Option<usize>,
     tx: mpsc::Sender<ShredEvent>,
@@ -41,7 +41,7 @@ pub async fn run(
                     Err(e) => tracing::warn!("pcap: failed to pin to CPU {}: {}", cpu, e),
                 }
             }
-            if let Err(e) = linux::capture_loop(port, &interface, recv_buf_size, &routes, anchor, &classifier, &tx, &drops, &cancel) {
+            if let Err(e) = linux::capture_loop(port, &interface, recv_buf_size, &routes, &clock, &classifier, &tx, &drops, &cancel) {
                 tracing::error!("Raw packet capture error: {:#}", e);
             }
         });
@@ -49,7 +49,7 @@ pub async fn run(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (port, interface, recv_buf_size, routes, anchor, classifier, pin_cpu, tx, drops, cancel);
+        let _ = (port, interface, recv_buf_size, routes, clock, classifier, pin_cpu, tx, drops, cancel);
         anyhow::bail!("Raw packet capture (AF_PACKET) is only supported on Linux")
     }
 }
@@ -58,14 +58,28 @@ pub async fn run(
 mod linux {
     use std::ffi::CString;
     use std::net::Ipv4Addr;
-    use std::time::Instant;
+    use std::sync::atomic::Ordering;
     use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
     use tracing::{info, warn};
 
+    use crate::clock::{ClockDomain, ClockSync};
     use crate::registry::{SourceCounters, ShredEvent};
     use crate::validate::{Classifier, Outcome};
     use super::PcapRoute;
+
+    const SOL_PACKET: libc::c_int = 263;
+    const PACKET_STATISTICS: libc::c_int = 6;
+
+    /// Kernel AF_PACKET counters since the last read: (packets, drops).
+    fn packet_statistics(fd: libc::c_int) -> Option<(u32, u32)> {
+        let mut st = libc::tpacket_stats { tp_packets: 0, tp_drops: 0 };
+        let mut len = std::mem::size_of::<libc::tpacket_stats>() as libc::socklen_t;
+        let r = unsafe {
+            libc::getsockopt(fd, SOL_PACKET, PACKET_STATISTICS, &mut st as *mut _ as *mut libc::c_void, &mut len)
+        };
+        if r < 0 { None } else { Some((st.tp_packets, st.tp_drops)) }
+    }
 
     /// Return the offset of the IP header within an Ethernet frame, handling a
     /// single 802.1Q VLAN tag if present. Returns None if the frame is too short
@@ -132,7 +146,7 @@ mod linux {
         interface: &str,
         recv_buf_size: usize,
         routes: &[PcapRoute],
-        anchor: crate::sources::kernel_ts::ClockAnchor,
+        clock: &ClockSync,
         classifier: &Classifier,
         tx: &mpsc::Sender<ShredEvent>,
         drops: &SourceCounters,
@@ -244,6 +258,18 @@ mod linux {
                 }
             };
 
+        let mode = if kernel_ts_enabled {
+            "kernel_realtime (SO_TIMESTAMPNS, AF_PACKET)".to_string()
+        } else {
+            "user_monotonic (SO_TIMESTAMPNS failed on AF_PACKET)".to_string()
+        };
+        let per_route: Vec<_> = routes.iter().map(|r| drops.get(r.source_id)).collect();
+        for c in &per_route {
+            c.set_mode(mode.clone());
+        }
+        // Reset the kernel counters so the end-of-run read covers this run only.
+        let _ = packet_statistics(fd);
+
         let iface_display = if interface.is_empty() { "all" } else { interface };
         info!(
             "Raw packet capture started (port={}, iface={}, {} route{}, {})",
@@ -263,9 +289,21 @@ mod linux {
         loop {
             if cancel.is_cancelled() { break; }
 
-            let (n, received_at) = if kernel_ts_enabled {
-                match crate::sources::kernel_ts::recv_with_timestamp(fd, &mut buf, &anchor) {
-                    Ok((n, ts)) => (n as isize, ts),
+            let (n, t_ns, domain, user_t) = if kernel_ts_enabled {
+                match crate::sources::kernel_ts::recv_with_timestamp(fd, &mut buf) {
+                    Ok((n, ts)) => {
+                        let user_t = clock.now_t();
+                        match ts {
+                            Some(rt) => {
+                                for c in &per_route { c.ts_kernel.fetch_add(1, Ordering::Relaxed); }
+                                (n as isize, clock.kernel_to_t(rt), ClockDomain::KERNEL, user_t)
+                            }
+                            None => {
+                                for c in &per_route { c.ts_missing_cmsg.fetch_add(1, Ordering::Relaxed); }
+                                (n as isize, user_t, ClockDomain::USER, user_t)
+                            }
+                        }
+                    }
                     Err(err) => {
                         if err.kind() == std::io::ErrorKind::WouldBlock
                             || err.kind() == std::io::ErrorKind::TimedOut
@@ -280,7 +318,7 @@ mod linux {
                 let n = unsafe {
                     libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
                 };
-                let ts = Instant::now();
+                let user_t = clock.now_t();
                 if n < 0 {
                     let err = std::io::Error::last_os_error();
                     if err.kind() == std::io::ErrorKind::WouldBlock
@@ -291,7 +329,8 @@ mod linux {
                     warn!("Raw packet capture recv error: {}", err);
                     continue;
                 }
-                (n, ts)
+                for c in &per_route { c.ts_user.fetch_add(1, Ordering::Relaxed); }
+                (n, user_t, ClockDomain::USER, user_t)
             };
 
             raw_count += 1;
@@ -316,6 +355,7 @@ mod linux {
                         for route in routes.iter() {
                             if route_matches(route, src_ip) {
                                 drops.inc_broken(route.source_id);
+                                drops.get(route.source_id).rx_packets.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -324,10 +364,13 @@ mod linux {
                         for (i, route) in routes.iter().enumerate() {
                             if route_matches(route, src_ip) {
                                 route_counts[i] += 1;
+                                per_route[i].rx_packets.fetch_add(1, Ordering::Relaxed);
                                 let event = ShredEvent {
                                     source: route.source_id,
                                     key,
-                                    received_at,
+                                    t_ns,
+                                    domain,
+                                    user_t_ns: user_t,
                                     validity,
                                 };
                                 if tx.try_send(event).is_err() {
@@ -340,6 +383,21 @@ mod linux {
             }
         }
 
+        match packet_statistics(fd) {
+            Some((pk, dr)) => {
+                info!("AF_PACKET kernel counters: {} packets, {} dropped by the kernel", pk, dr);
+                // A kernel drop is not attributable to a route (it never
+                // reached the filter in userspace): charge it to every route.
+                for c in &per_route {
+                    c.socket_drops.fetch_add(dr as u64, Ordering::Relaxed);
+                }
+            }
+            None => warn!("AF_PACKET: PACKET_STATISTICS unavailable; kernel drops not counted"),
+        }
+        for c in &per_route {
+            *c.cpu.lock().unwrap() = crate::sources::kernel_ts::thread_usage();
+            c.finished.store(true, Ordering::Release);
+        }
         unsafe { libc::close(fd); }
         info!(
             "Raw packet capture stopped ({} packets, {} parsed as shreds)",
@@ -354,6 +412,8 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::registry::SourceId;
+        use std::collections::HashSet;
 
         /// Build an Ethernet+IPv4+UDP frame with optional 802.1Q VLAN tag.
         fn build_frame(vlan_tag: Option<u16>, src_ip: [u8; 4], dst_port: u16, payload: &[u8]) -> Vec<u8> {

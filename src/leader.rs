@@ -127,3 +127,39 @@ pub async fn fetch_leader_slots(rpc_url: &str, leader_pubkey: &str) -> Result<Ha
 
     Ok(leader_slots)
 }
+
+/// Fetch the full leader schedule of the current epoch: slot → leader identity.
+pub async fn fetch_leader_map(rpc_url: &str) -> Result<std::collections::HashMap<u64, String>> {
+    let client = reqwest::Client::new();
+    let sched: RpcResponse = client
+        .post(rpc_url)
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "getLeaderSchedule", "params": [null]}))
+        .send()
+        .await
+        .with_context(|| format!("Failed to connect to RPC: {}", rpc_url))?
+        .json()
+        .await
+        .with_context(|| "Failed to parse getLeaderSchedule response")?;
+    if let Some(err) = sched.error {
+        anyhow::bail!("RPC error: {}", err);
+    }
+    let epoch: RpcResponse = client
+        .post(rpc_url)
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo"}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let e = epoch.result.ok_or_else(|| anyhow::anyhow!("no getEpochInfo result"))?;
+    let first = e.get("absoluteSlot").and_then(|v| v.as_u64()).unwrap_or(0) - e.get("slotIndex").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut map = std::collections::HashMap::new();
+    if let Some(obj) = sched.result.as_ref().and_then(|v| v.as_object()) {
+        for (leader, idxs) in obj {
+            for i in idxs.as_array().into_iter().flatten().filter_map(|v| v.as_u64()) {
+                map.insert(first + i, leader.clone());
+            }
+        }
+    }
+    info!("Leader schedule loaded: {} slots in the current epoch", map.len());
+    Ok(map)
+}

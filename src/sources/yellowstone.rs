@@ -9,6 +9,7 @@ use anyhow::Result;
 use futures::StreamExt;
 
 use crate::config::YellowstoneConfig;
+use crate::clock::{ClockDomain, ClockSync};
 use crate::registry::{SourceCounters, GrpcLatencyEvent, SlotEvent, SourceId};
 
 pub mod proto {
@@ -31,6 +32,7 @@ pub async fn run(
     grpc_tx: mpsc::Sender<GrpcLatencyEvent>,
     drops: SourceCounters,
     cancel: CancellationToken,
+    clock: ClockSync,
 ) -> Result<()> {
     tokio::spawn(async move {
         loop {
@@ -38,7 +40,7 @@ pub async fn run(
                 break;
             }
 
-            match connect_and_stream(&config, &tx, &grpc_tx, &drops, &cancel, source_id, account_source_id).await {
+            match connect_and_stream(&config, &tx, &grpc_tx, &drops, &cancel, source_id, account_source_id, &clock).await {
                 Ok(()) => break,
                 Err(e) => {
                     warn!("Yellowstone stream error: {}, reconnecting...", e);
@@ -64,6 +66,7 @@ struct EntryRecord {
     received_at: Instant,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_stream(
     config: &YellowstoneConfig,
     tx: &mpsc::Sender<SlotEvent>,
@@ -72,6 +75,7 @@ async fn connect_and_stream(
     cancel: &CancellationToken,
     source_id: SourceId,
     account_source_id: Option<SourceId>,
+    clock: &ClockSync,
 ) -> anyhow::Result<()> {
     let channel = Channel::from_shared(config.endpoint.clone())?
         .connect()
@@ -154,13 +158,15 @@ async fn connect_and_stream(
         match msg {
             Some(Ok(update)) => {
                 let received_at = Instant::now();
+                let t_ns = clock.now_t();
                 match update.update_oneof {
                     Some(UpdateOneof::Slot(slot_update)) => {
                         if slot_update.status == SlotStatus::SlotFirstShredReceived as i32 {
                             let event = SlotEvent {
                                 source: source_id,
                                 slot: slot_update.slot,
-                                received_at,
+                                t_ns,
+                                domain: ClockDomain::USER,
                             };
                             if tx.try_send(event).is_err() {
                                 drops.inc_drop(source_id);
@@ -188,7 +194,8 @@ async fn connect_and_stream(
                                 let slot_event = SlotEvent {
                                     source: aid,
                                     slot: acct_update.slot,
-                                    received_at,
+                                    t_ns,
+                                    domain: ClockDomain::USER,
                                 };
                                 if tx.try_send(slot_event).is_err() {
                                     drops.inc_drop(aid);

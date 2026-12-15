@@ -1,0 +1,80 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler jq
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release --locked
+      - name: Tests (incl. Linux-only kernel-timestamp / AF_PACKET code)
+        run: cargo test --release --locked
+      - name: Clippy (errors fail; warnings reported)
+        run: cargo clippy --release --all-targets --locked
+      - name: Smoke — clock / kernel timestamp validation
+        run: ./target/release/orbshred clockcheck --secs 3 --packets 5000 --json ci-out-clockcheck.json
+      - name: Smoke — synthetic replay, determinism across processing orders
+        run: |
+          mkdir -p ci-out
+          ./target/release/orbshred synth -c bench/synth.toml -o ci-out/synth
+          ./target/release/orbshred replay -c ci-out/synth/replay.toml --report ci-out/replay-ts
+          ./target/release/orbshred replay -c ci-out/synth/replay.toml --order file --report ci-out/replay-file
+          ./target/release/orbshred replay -c ci-out/synth/replay.toml --order round-robin --report ci-out/replay-rr
+          a=$(jq -r .results_hash ci-out/replay-ts.json); b=$(jq -r .results_hash ci-out/replay-file.json); c=$(jq -r .results_hash ci-out/replay-rr.json)
+          echo "results_hash: $a / $b / $c"
+          test "$a" = "$b" && test "$a" = "$c"
+      - name: Smoke — loopback burst bench
+        run: ./target/release/orbshred bench -c bench/ci.toml -o ci-out/bench
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: smoke-reports
+          path: |
+            ci-out-clockcheck.json
+            ci-out/*.json
+            ci-out/*.md
+            ci-out/bench/
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install protoc
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package
+        run: |
+          name=orbshred-${GITHUB_REF_NAME}-x86_64-linux-gnu
+          mkdir "$name" && cp target/release/orbshred README.md config.example.toml "$name"/ && cp -r bench "$name"/
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            orbshred-*.tar.gz
+            orbshred-*.tar.gz.sha256

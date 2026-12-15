@@ -61,6 +61,8 @@ struct WinRow {
     source: String,
     #[tabled(rename = "Won First")]
     wins: String,
+    #[tabled(rename = "Tied First")]
+    ties: String,
     #[tabled(rename = "Total Received")]
     total_received: String,
     #[tabled(rename = "Win Rate")]
@@ -214,7 +216,7 @@ pub fn print_results(stats: &BenchmarkStats, start_time: chrono::DateTime<chrono
     println!();
 
     // First-arrival wins — sorted by most wins descending
-    println!("FIRST ARRIVAL WINS  (which source received each shred first)");
+    println!("FIRST ARRIVAL WINS  (strictly first; equal earliest timestamps are counted as ties)");
     let mut win_data: Vec<(u64, WinRow)> = stats
         .sources
         .iter()
@@ -232,6 +234,7 @@ pub fn print_results(stats: &BenchmarkStats, start_time: chrono::DateTime<chrono
             (s.wins, WinRow {
                 source: s.name.clone(),
                 wins: num_fmt(s.wins),
+                ties: num_fmt(s.ties),
                 total_received: num_fmt(s.received),
                 win_rate: rate,
                 valid_wins: num_fmt(s.valid_wins),

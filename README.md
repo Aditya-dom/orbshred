@@ -267,6 +267,86 @@ The report includes:
 
 ---
 
+## Measurement correctness, replay and benchmarking
+
+**First-arrival attribution.** The registry keeps the minimum *receive timestamp* per shred, never the order the aggregator processed events in (sources run on separate threads, so an earlier-stamped packet can be processed later). Equal timestamps are ties, not wins; `first_source` breaks ties by the lowest source id so results do not depend on processing order.
+
+**Clock domains.** Every arrival carries `(t_ns, clock)`: `kernel_realtime` (SO_TIMESTAMPNS software stamp — not NIC hardware), `user_monotonic` (userspace read after `recv`, or gRPC delivery), or `pcap_file` (replay). Paired latency compares only same-domain stamps; mixed kernel/user pairs are counted and excluded. A monitor samples realtime−monotonic every 100 ms; that offset only moves on a wall-clock step, leap second or suspend, so any change is recorded with its time window and arrivals inside it are excluded. Missing kernel stamps are counted per source (`ts_missing_cmsg`), never silently replaced.
+
+```bash
+orbshred clockcheck --secs 60 --json clock.json   # monitor + loopback bracket test + cross-CPU monotonic test
+```
+
+**Paired statistics.** For every source pair, on shreds both received: Δ = t_A − t_B (negative ⇒ A first), mean / median / p1…p99, win / loss / tie rates, a naive iid CI (for comparison only), a slot-cluster-robust CI, a slot-cluster bootstrap (10,000 reps) for mean, median and win rate, a slot-level sign-flip test, per-slot stability, and splits by shred type, congestion third and leader. Coverage is reported separately on the union of all observed shreds. On synthetic data with slot-level correlation the clustered intervals cover the true mean 93–94 % of the time (1,000 seeded runs); the naive interval covers it 35 %.
+
+**Deterministic replay.**
+
+```bash
+orbshred synth -c bench/synth.toml -o out/            # pcaps with known delays + truth.json + replay.toml
+orbshred replay -c out/replay.toml --report out/r     # out/r.json + out/r.md
+orbshred replay -c out/replay.toml --order file --report out/r2   # same results_hash
+```
+
+Replay modes: `fast` (default, lossless), `realtime`, `scaled --speed N`, `burst --burst-size N`. With more than one input every input must declare `clock_group`; different clocks are never compared. The report records SHA-256 of every input file and of the effective configuration, plus `results_hash` over the deterministic part of the report.
+
+**Burst bench (loopback).** `orbshred bench -c bench/matrix.toml -o out/` runs paced shred-sized UDP bursts into real receive sources and reconciles every packet: sent = received + socket drops (SO_RXQ_OVFL, cross-checked with /proc/net/udp) + unexplained; received = unparseable + channel drops + recorded. It reports per-thread CPU, context switches, peak RSS, queue depth, processing latency and (where perf is permitted) cache misses. Loopback measures processing capacity only, not Solana network latency.
+
+**CI.** `.github/workflows/ci.yml` builds, tests (including the Linux-only kernel-timestamp and AF_PACKET code), runs clippy and smoke-runs clockcheck, synth→replay (results hash identical across three processing orders) and a short bench on every push and PR; a `v*` tag builds and attaches a Linux release tarball.
+
+---
+
+## Validation results
+
+All figures below come from `cargo test --release` and from `orbshred synth` + `orbshred replay` with `bench/synth.toml` (seed 42: 300 slots, 38,404 shreds, three simulated delivery paths with known delays, slot-level correlation, loss, duplicates, reordering, malformed packets and µs timestamp rounding). They validate the measurement and statistics; they are not live network measurements.
+
+### First-arrival attribution
+
+| Check | Result |
+|---|---|
+| Regression tests (earlier stamp processed later, both directions; equal timestamps; duplicates; out-of-order delivery; missing sources; new minimum) | 7 / 7 pass |
+| Replay of 113,978 arrivals in three processing orders (timestamp, file-sequential, round-robin) | identical `results_hash`, although 129 / 13,183 / 23,936 arrivals were processed after a later-stamped copy |
+| Previous logic (first *processed* arrival wins) on the same data | wrong first source for 32 % of shreds (file order) and 69 % (reverse order); the fixed registry matches the timestamp answer on every shred |
+
+### Paired latency recovers known delays
+
+Δ = t_A − t_B, negative ⇒ A first. 95 % intervals.
+
+| Pair | Injected mean Δ | Measured mean Δ | Naive iid CI | Slot-clustered CI | Slot-bootstrap CI | Design effect |
+|---|---:|---:|---|---|---|---:|
+| fast − relay | −61.5 µs | −61.5 µs | [−61.8, −61.2] | [−65.3, −57.7] | [−65.3, −57.8] | 136 |
+| fast − lossy | −10.0 µs | −8.2 µs | [−8.5, −8.0] | [−10.6, −5.9] | [−10.5, −6.0] | 120 |
+| relay − lossy | +51.5 µs | +53.2 µs | [+52.9, +53.5] | [+49.5, +56.9] | [+49.5, +56.9] | 127 |
+
+The slot-clustered intervals cover the injected value for every pair; the naive interval misses it in two of three (the `lossy` path's µs rounding moves its pairs by ~0.5 µs). The injected 20 µs busy-slot penalty on `relay` shows in the congestion split (busiest-third median −65.9 µs vs quietest-third −49.6 µs for fast − relay), and none is reported where none was injected.
+
+### Interval calibration (1,000 seeded experiments, nominal 95 %)
+
+| Interval | Coverage of the true mean |
+|---|---:|
+| Naive iid (shreds treated as independent) | 35 % |
+| Slot-clustered (CR1) | 94 % |
+| Slot-cluster bootstrap | 93 % |
+
+### Coverage and packet accounting
+
+| Path | Coverage | Missing | Unparseable (measured / injected) | Duplicates injected |
+|---|---:|---:|---:|---:|
+| fast | 100.0 % | 0 | 0 / 0 | 0 |
+| relay | 100.0 % | 0 | 0 / 0 | 0 |
+| lossy | 94.9 % | 1,945 | 168 / 168 | 711 (1.9 % duplicate rate measured) |
+
+### Status
+
+| Item | Status |
+|---|---|
+| Unit + end-to-end tests | 75 / 75 pass (macOS); Linux-only paths (kernel timestamps, AF_PACKET, `sendmmsg`, perf counters) compile and run in CI |
+| Determinism (same input + config ⇒ same `results_hash`) | verified across runs and processing orders |
+| Clock-step / suspend detection | verified with an injected test clock; not exercised on a live host clock |
+| Burst benchmark on Linux hardware (`bench/matrix.toml`) | not yet run; results will be added here |
+| Replay of recorded production Solana captures | not yet run (needs a capture from a host receiving shreds) |
+
+---
+
 ## Limitations
 
 - All latency numbers are relative to the fastest source on the same machine — not absolute wall-clock latency from block production
